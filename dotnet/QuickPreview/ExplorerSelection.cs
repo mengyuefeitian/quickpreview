@@ -729,6 +729,13 @@ namespace QuickPreview
             catch { list.Sort(StringComparer.OrdinalIgnoreCase); }
         }
 
+        /// <summary>两个文件名比较：与资源管理器「名称」列同口径（数字感知 + locale）。</summary>
+        public static int CompareNames(string a, string b)
+        {
+            try { return StrCmpLogicalW(a, b); }
+            catch { return string.Compare(a, b, StringComparison.CurrentCultureIgnoreCase); }
+        }
+
         private static string _lastSelectedPath;        private static long _lastSelectTick;
 
         private static bool TrySelect(dynamic w, string dir, string name, string path)

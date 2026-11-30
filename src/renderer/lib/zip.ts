@@ -15,7 +15,7 @@
 // 【为什么必须有第 3 条】1.5GB 的包以前走 `fetch(整份)`，会是一个 200 全量响应，
 // 1.5GB 一次性塞进 WebView2，浏览器进程被打爆、连带宿主退出 —— 用户看到的就是
 // "预览压缩包直接闪退"。现在大包连一次全量读都不会发。
-import { el, appLocalUrl } from './util';
+import { el, appLocalUrl, decodeTextBytes } from './util';
 import { postToHost } from './host';
 import {
   readZipDirectory, methodLabel, methodReadable,
@@ -125,11 +125,60 @@ function normalize(dir: ZipDirEntry[], lockedOf: (e: ZipDirEntry) => boolean): {
 }
 
 /**
- * 小包：整包已在内存，用 JSZip 解析，能读内容。
- * JSZip 遇到加密条目/不认识的算法是「整个包一起抛错」，清单也列不出来，
- * 所以这里必须 try，失败后退化到直读中央目录。
+ * 小包：整包已在内存，直接解析中央目录（不解压整包）。
+ *
+ * 【为什么不用 JSZip 列清单】JSZip 对没有 UTF-8 标志位（bit 11）的条目一律按 CP437 解码，
+ * 而国内工具打出来的 GBK 包几乎从不写这个位（实测某产品文档包 flag=0x0000），
+ * 于是中文名全变成「API░▓╚½╝∞▓Γ…」这种乱码，一个名字都认不出来。
+ * 中央目录我们本来就会直读（zipdir.ts 的 decodeName 先试 UTF-8 再试 GBK），
+ * 解压走 DecompressionStream —— 与「大包按区间读」完全同一条路，
+ * 只是把区间读取换成内存切片。所以这条路上 JSZip 是多余的。
+ *
+ * JSZip 只在「我们自己解不开中央目录」时兜底（非标准扩展字段、怪异的本地头等），
+ * 那种包至少还能把清单列出来，名字可能是乱码，但总比什么都没有强。
  */
 async function bufferSource(ab: ArrayBuffer, name: string): Promise<ZipSource> {
+  const t0 = Date.now();
+  try {
+    const dir = readZipDirectory(ab);
+    const { entries, dirs } = normalize(dir.entries, (e) => e.encrypted || !methodReadable(e.method));
+    const bytes = new Uint8Array(ab);
+    const read: RangeRead = async (start, end) => bytes.subarray(start, end + 1);
+
+    postToHost({
+      type: 'log',
+      message: `ZIP 中央目录直读：${name}（${entries.length} 个文件，${Date.now() - t0} ms）`
+    });
+
+    return {
+      archiveSize: ab.byteLength,
+      entries,
+      dirs,
+      indexOnly: false,
+      notice: '',
+      read: async (e) => {
+        if (e.locked) throw new Error(e.lockReason);
+        return extractEntryByRange(
+          {
+            path: e.path, dir: false, size: e.size, compressed: e.compressed,
+            date: e.date, method: e.method, encrypted: false, offset: e.offset
+          },
+          read
+        );
+      }
+    };
+  } catch (err: any) {
+    postToHost({
+      type: 'log',
+      message: `ZIP 中央目录直读失败（${err?.message || err}），改用 JSZip 兜底：${name}`
+    });
+  }
+
+  return await jszipSource(ab, name);
+}
+
+/** 兜底通道：JSZip 读整包。名字可能因 CP437 解码而乱码，仅用于结构异常的包。 */
+async function jszipSource(ab: ArrayBuffer, name: string): Promise<ZipSource> {
   let zip: any = null;
   let zipErr = '';
   try {
@@ -139,53 +188,34 @@ async function bufferSource(ab: ArrayBuffer, name: string): Promise<ZipSource> {
   } catch (e: any) {
     zipErr = e?.message || String(e);
   }
+  if (!zip) throw new Error('无法解析该压缩包：' + zipErr);
 
-  if (zip) {
-    const raw: ZipDirEntry[] = [];
-    zip.forEach((path: string, f: any) => {
-      const meta: any = (f as any)._data || {};
-      raw.push({
-        path: f.dir ? path.replace(/\/+$/, '') : path,
-        dir: !!f.dir,
-        size: Number(meta.uncompressedSize) || 0,
-        compressed: Number(meta.compressedSize) || 0,
-        date: meta.date instanceof Date ? meta.date : null,
-        // JSZip 已经解开整包，说明算法它认识、也没有加密
-        method: 8,
-        encrypted: false,
-        offset: -1
-      });
+  const raw: ZipDirEntry[] = [];
+  zip.forEach((path: string, f: any) => {
+    const meta: any = (f as any)._data || {};
+    raw.push({
+      path: f.dir ? path.replace(/\/+$/, '') : path,
+      dir: !!f.dir,
+      size: Number(meta.uncompressedSize) || 0,
+      compressed: Number(meta.compressedSize) || 0,
+      date: meta.date instanceof Date ? meta.date : null,
+      // JSZip 已经解开整包，说明算法它认识、也没有加密
+      method: 8,
+      encrypted: false,
+      offset: -1
     });
-    const { entries, dirs } = normalize(raw, () => false);
-    return {
-      archiveSize: ab.byteLength,
-      entries,
-      dirs,
-      indexOnly: false,
-      notice: '',
-      read: async (e) => {
-        const f = zip.file(e.path);
-        if (!f) throw new Error('条目已失效');
-        return await f.async('arraybuffer');
-      }
-    };
-  }
-
-  // ---- 退化：直读中央目录，至少把清单列出来 ----
-  const dir = readZipDirectory(ab);   // 再失败就让它抛出去，由上层显示
-  const { entries, dirs } = normalize(dir.entries, (e) => e.encrypted || !methodReadable(e.method));
-  postToHost({
-    type: 'log',
-    message: `ZIP 无法用 JSZip 解析（${zipErr}），已改为直读中央目录列出清单：${name}（${entries.length} 个文件）`
   });
+  const { entries, dirs } = normalize(raw, () => false);
   return {
     archiveSize: ab.byteLength,
     entries,
     dirs,
-    indexOnly: true,
+    indexOnly: false,
     notice: '',
     read: async (e) => {
-      throw new Error(e.locked ? e.lockReason : '该压缩包无法解压内容，请用压缩软件打开');
+      const f = zip.file(e.path);
+      if (!f) throw new Error('条目已失效');
+      return await f.async('arraybuffer');
     }
   };
 }
@@ -534,7 +564,8 @@ export async function renderZipView(
         const buf = await src.read(e);
         if (opts.stale()) return;
         const slice = buf.byteLength > MAX_INLINE_TEXT ? buf.slice(0, MAX_INLINE_TEXT) : buf;
-        const text = new TextDecoder('utf-8').decode(new Uint8Array(slice));
+        // 包内文本的编码同样不能假定 UTF-8：GBK 的 .txt/.csv 在国内很常见
+        const text = decodeTextBytes(new Uint8Array(slice));
         box.innerHTML = '';
         const pre = el('pre', 'zip-pv-text');
         pre.textContent = text;

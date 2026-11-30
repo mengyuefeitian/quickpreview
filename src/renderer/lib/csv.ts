@@ -1,5 +1,6 @@
 // CSV 预览：按 Excel 的样子展示（表头 + 行号 + 隔行底色），
 // 自动识别编码（UTF-8 / UTF-16 / GBK）与分隔符（, ; \t |）。
+import { decodeTextSmart } from './util';
 
 export interface CsvTable {
   rows: string[][];
@@ -19,31 +20,7 @@ const DELIMS: Array<{ ch: string; name: string }> = [
 
 /** 解码文本：优先 BOM，其次严格 UTF-8，再退回 GBK（国内导出的 CSV 常见 GBK）。 */
 export function decodeText(ab: ArrayBuffer): { text: string; encoding: string } {
-  const b = new Uint8Array(ab);
-
-  if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) {
-    return { text: new TextDecoder('utf-8').decode(b.subarray(3)), encoding: 'UTF-8 (BOM)' };
-  }
-  if (b.length >= 2 && b[0] === 0xff && b[1] === 0xfe) {
-    return { text: new TextDecoder('utf-16le').decode(b.subarray(2)), encoding: 'UTF-16 LE' };
-  }
-  if (b.length >= 2 && b[0] === 0xfe && b[1] === 0xff) {
-    return { text: new TextDecoder('utf-16be').decode(b.subarray(2)), encoding: 'UTF-16 BE' };
-  }
-
-  try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(b);
-    return { text, encoding: 'UTF-8' };
-  } catch { /* 不是合法 UTF-8，继续尝试 GBK */ }
-
-  for (const enc of ['gbk', 'gb18030']) {
-    try {
-      const text = new TextDecoder(enc).decode(b);
-      if (text) return { text, encoding: enc.toUpperCase() };
-    } catch { /* 继续 */ }
-  }
-
-  return { text: new TextDecoder('windows-1252').decode(b), encoding: 'Windows-1252' };
+  return decodeTextSmart(new Uint8Array(ab));
 }
 
 /**

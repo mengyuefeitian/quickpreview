@@ -5,7 +5,10 @@
 // 宿主在此之前下发的 open 指令只能排队，表现为"按空格后要等好几秒才有内容"。
 // 拆包后首屏只剩几十 KB，页面几乎立刻就绪，各类型首次预览时再加载自己需要的库。
 import { appLocalUrl, el } from './util';
-import { isWebView2, QP, postToHost, requestFile, requestMedia, requestFolderStat } from './host';
+import {
+  isWebView2, QP, postToHost, requestFile, requestMedia,
+  requestFolderStat, requestFolderList, type FolderStatEntry
+} from './host';
 import { renderPdfViewer, type Pager } from './pdfview';
 import { readCsv, buildCsvView } from './csv';
 import { renderTextViewer } from './text';
@@ -440,6 +443,26 @@ function fmtDuration(sec: number): string {
  * 拿到宿主统计结果后刷新为真实大小/文件数/子目录数/顶层内容。
  * 统计走消息往返通道（宿主后台线程执行，超时会截断），不会把页面卡住。
  */
+/** 文件夹预览里最多能往下展开几层（被预览的文件夹本身算第 0 层）。 */
+const FV_MAX_DEPTH = 5;
+
+interface FvNode {
+  name: string;
+  path: string;
+  dir: boolean;
+  size: number;
+  modified: string;
+  /** 相对被预览文件夹的层级：直接子项是 1 */
+  depth: number;
+  expanded: boolean;
+  loading: boolean;
+  loaded: boolean;
+  error: string;
+  /** 子项总数（可能大于 children.length，说明被上限截断） */
+  childTotal: number;
+  children: FvNode[];
+}
+
 async function renderFolder(item: FileItem, body: Body, bar: Bar, my: number): Promise<void> {
   body.innerHTML = '';
   const wrap = el('div', 'folder-view');
@@ -498,30 +521,167 @@ async function renderFolder(item: FileItem, body: Body, bar: Bar, my: number): P
   (timeCell.querySelector('.fv-v') as HTMLElement).textContent = r.modified || '—';
   setBar(bar, item, r.truncated ? `文件夹 · 统计超时（${r.elapsedMs}ms）` : `文件夹 · ${r.elapsedMs}ms`);
 
-  const entries: any[] = Array.isArray(r.entries) ? r.entries : [];
+  const entries: FolderStatEntry[] = Array.isArray(r.entries) ? r.entries : [];
   if (!entries.length) {
     listBox.appendChild(el('div', 'fv-empty', '（空文件夹）'));
     return;
   }
+
+  // ---------- 目录树 ----------
+  // 只渲染"当前看得见"的行：展开时才向宿主问那一层（folderList，不递归统计），
+  // 收起时只改状态、不删节点，再次展开不必重新读盘。
+  const rootPathOf = (parent: string, name: string): string =>
+    parent.replace(/[\\/]+$/, '') + '\\' + name;
+
+  const toNode = (e: FolderStatEntry, parentPath: string, depth: number): FvNode => ({
+    name: e.name,
+    path: rootPathOf(parentPath, e.name),
+    dir: !!e.dir,
+    size: e.size || 0,
+    modified: e.modified || '',
+    depth,
+    expanded: false,
+    loading: false,
+    loaded: false,
+    error: '',
+    childTotal: 0,
+    children: []
+  });
+
+  const tree: FvNode[] = entries.map((e) => toNode(e, item.path, 1));
+
   const tbl = document.createElement('table');
   tbl.className = 'fv-table';
   tbl.innerHTML =
     '<thead><tr><th>名称</th><th class="num">大小</th><th>修改时间</th></tr></thead>';
   const tb = document.createElement('tbody');
-  for (const e of entries) {
-    const tr = document.createElement('tr');
-    const td1 = document.createElement('td');
-    td1.innerHTML = (e.dir ? '📁 ' : '📄 ') + escapeHtml(e.name);
-    const td2 = document.createElement('td');
-    td2.className = 'num';
-    td2.textContent = e.dir ? '—' : humanSize(e.size || 0);
-    const td3 = document.createElement('td');
-    td3.textContent = e.modified || '';
-    tr.appendChild(td1); tr.appendChild(td2); tr.appendChild(td3);
-    tb.appendChild(tr);
-  }
   tbl.appendChild(tb);
   listBox.appendChild(tbl);
+
+  const tipRow = (n: FvNode, text: string): HTMLElement => {
+    const tr = document.createElement('tr');
+    tr.className = 'fv-tip-row';
+    const td = document.createElement('td');
+    td.colSpan = 3;
+    td.className = 'fv-tip';
+    td.style.paddingLeft = (10 + n.depth * 16) + 'px';
+    td.textContent = text;
+    tr.appendChild(td);
+    return tr;
+  };
+
+  const rowOf = (n: FvNode): HTMLElement => {
+    const tr = document.createElement('tr');
+    tr.className = n.dir ? 'fv-row fv-dir' : 'fv-row';
+
+    const td1 = document.createElement('td');
+    td1.className = 'fv-name-cell';
+    const pad = el('span', 'fv-pad');
+    pad.style.width = ((n.depth - 1) * 16) + 'px';
+    td1.appendChild(pad);
+
+    if (n.dir) {
+      const deepest = n.depth >= FV_MAX_DEPTH;
+      const tw = el('span', 'fv-tw');
+      if (deepest) {
+        tw.classList.add('fv-tw-off');
+        tw.title = `最多展开 ${FV_MAX_DEPTH} 层`;
+      } else {
+        tw.textContent = n.loading ? '…' : (n.expanded ? '▾' : '▸');
+        tw.title = n.expanded ? '收起' : '展开';
+      }
+      td1.appendChild(tw);
+    } else {
+      const tw = el('span', 'fv-tw fv-tw-off');
+      td1.appendChild(tw);
+    }
+
+    td1.appendChild(el('span', 'fv-ic', n.dir ? '📁' : '📄'));
+    const nm = el('span', 'fv-tx');
+    nm.textContent = n.name;          // 文件名一律走 textContent，避免尖括号被当标签
+    nm.title = n.path;
+    td1.appendChild(nm);
+
+    const td2 = document.createElement('td');
+    td2.className = 'num';
+    td2.textContent = n.dir ? '—' : humanSize(n.size);
+    const td3 = document.createElement('td');
+    td3.textContent = n.modified;
+    tr.appendChild(td1); tr.appendChild(td2); tr.appendChild(td3);
+
+    if (n.dir) {
+      tr.addEventListener('click', () => { void toggle(n); });
+      tr.classList.toggle('fv-open', n.expanded);
+    }
+    return tr;
+  };
+
+  async function loadChildren(n: FvNode): Promise<void> {
+    n.loading = true;
+    n.error = '';
+    drawTree();
+    try {
+      const res = await requestFolderList(n.path);
+      if (stale(my)) return;
+      if (!res || !res.ok) {
+        n.error = res?.error || '读取失败';
+      } else {
+        const list: FolderStatEntry[] = Array.isArray(res.entries) ? res.entries : [];
+        n.children = list.map((e) => toNode(e, n.path, n.depth + 1));
+        n.childTotal = typeof res.total === 'number' ? res.total : n.children.length;
+        n.loaded = true;
+      }
+    } catch (e: any) {
+      if (stale(my)) return;
+      n.error = e?.message || String(e);
+    }
+    n.loading = false;
+    if (!stale(my)) drawTree();
+  }
+
+  async function toggle(n: FvNode): Promise<void> {
+    if (!n.dir || n.depth >= FV_MAX_DEPTH) return;
+    if (n.expanded) { n.expanded = false; drawTree(); return; }
+    n.expanded = true;
+    if (n.loaded || n.loading) { drawTree(); return; }
+    await loadChildren(n);
+  }
+
+  function drawTree(): void {
+    tb.innerHTML = '';
+    const walk = (list: FvNode[]): void => {
+      for (const n of list) {
+        tb.appendChild(rowOf(n));
+        if (!n.dir || !n.expanded) continue;
+        if (n.loading) { tb.appendChild(tipRow(n, '读取中…')); continue; }
+        if (n.error) { tb.appendChild(tipRow(n, '读取失败：' + n.error)); continue; }
+        if (!n.loaded) continue;
+        if (!n.children.length) { tb.appendChild(tipRow(n, '（空文件夹）')); continue; }
+        walk(n.children);
+        if (n.childTotal > n.children.length) {
+          tb.appendChild(tipRow(n, `（仅显示前 ${n.children.length} 项，共 ${n.childTotal} 项）`));
+        }
+      }
+    };
+    walk(tree);
+
+    // 顶层被 MaxEntries 截断时也要说清楚，别让用户以为文件夹里只有这些
+    const totalTop = typeof r.entriesTotal === 'number' ? r.entriesTotal : entries.length;
+    if (totalTop > entries.length) {
+      tb.appendChild(tipRow(
+        { depth: 1 } as FvNode,
+        `（仅显示前 ${entries.length} 项，共 ${totalTop} 项）`
+      ));
+    }
+  }
+
+  drawTree();
+
+  postToHost({
+    type: 'log',
+    message: `文件夹预览：${item.name}（${entries.length}/${r.entriesTotal ?? entries.length} 项，`
+      + `递归 ${r.files} 文件 / ${r.dirs} 目录，${r.elapsedMs}ms）`
+  });
 }
 
 /**

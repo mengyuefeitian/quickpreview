@@ -798,7 +798,10 @@ namespace QuickPreview
                     return TriggerResult.NotSupported;
                 }
 
-                ShowPreview(first, isDir ? new List<string>() : SiblingsOf(first, sel));
+                // 文件夹也能预览（显示文件夹信息面板），所以它同样要带上兄弟项 ——
+                // 以前文件夹传的是空列表，导致「预览某个文件夹后按方向键毫无反应」，
+                // 用户只能关掉窗口重新选下一个（单个文件预览时却一切正常，问题很隐蔽）。
+                ShowPreview(first, SiblingsOf(first, sel));
                 return TriggerResult.Opened;
             }
             catch (Exception ex)
@@ -816,7 +819,7 @@ namespace QuickPreview
             if (selection != null && selection.Count > 1)
             {
                 foreach (var p in selection)
-                    if (File.Exists(p)) list.Add(p);
+                    if (IsNavigable(p)) list.Add(p);
                 return list;
             }
 
@@ -838,9 +841,12 @@ namespace QuickPreview
 
                     if (hasSelf)
                     {
+                        // 目录名一次取齐再比对：视图顺序是同一个文件夹里的项，
+                        // 若对每一项都做 Directory.Exists，几千项就是几千次系统调用
+                        var dirs = DirNameSet(Path.GetDirectoryName(path));
                         foreach (var p in order)
-                            if (FileTypes.IsPreviewable(p)) list.Add(p);
-                        Log.I(LogKind.Preview, "翻页顺序取自资源管理器视图（" + list.Count + " 个可预览项）");
+                            if (FileTypes.IsPreviewable(p) || dirs.Contains(FileNameOf(p))) list.Add(p);
+                        Log.I(LogKind.Preview, "翻页顺序取自资源管理器视图（" + list.Count + " 个可翻页项）");
                         return list;
                     }
                     Log.D(LogKind.Preview, "视图顺序里没有当前文件（可能跨标签/跨窗口），退回自排序");
@@ -856,14 +862,51 @@ namespace QuickPreview
             {
                 var dir = Path.GetDirectoryName(path);
                 if (string.IsNullOrEmpty(dir)) return list;
-                var files = new List<string>(Directory.GetFiles(dir));
-                ExplorerSelection.SortNatural(files);
-                foreach (var f in files)
-                    if (FileTypes.IsPreviewable(f)) list.Add(f);
+                // 文件夹也算可翻页项：预览文件夹时按方向键同样要能跳到下一个
+                var dirs = DirNameSet(dir);
+                var all = new List<string>(Directory.GetFileSystemEntries(dir));
+                ExplorerSelection.SortNatural(all);
+                foreach (var f in all)
+                    if (FileTypes.IsPreviewable(f) || dirs.Contains(FileNameOf(f))) list.Add(f);
             }
             catch { }
 
             return list;
+        }
+
+        /// <summary>路径的文件名部分（去掉末尾分隔符，文件夹名也能取到）。</summary>
+        private static string FileNameOf(string path)
+        {
+            try { return Path.GetFileName(path.TrimEnd('\\', '/')) ?? string.Empty; }
+            catch { return string.Empty; }
+        }
+
+        /// <summary>某个文件夹下所有子目录名（忽略大小写）。一次系统调用，供成批判断用。</summary>
+        private static HashSet<string> DirNameSet(string dir)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return set;
+                foreach (var d in Directory.GetDirectories(dir)) set.Add(FileNameOf(d));
+            }
+            catch { /* 无权限等情况下当作没有子目录，不影响文件翻页 */ }
+            return set;
+        }
+
+        /// <summary>
+        /// 能否作为「翻页列表」里的一项：可预览的文件，或任意文件夹（文件夹有自己的信息面板）。
+        /// 以前只认 FileTypes.IsPreviewable，文件夹被整批过滤掉，于是预览文件夹后翻不动。
+        /// 只用于多选（项数很少）；按目录整批判断走 DirNameSet，避免逐项查盘。
+        /// </summary>
+        private static bool IsNavigable(string path)
+        {
+            try
+            {
+                if (FileTypes.IsPreviewable(path)) return true;
+                return Directory.Exists(path);
+            }
+            catch { return false; }
         }
 
         // ---------- 显示 / 隐藏预览 ----------
@@ -1351,13 +1394,14 @@ namespace QuickPreview
                     bool isDir = Directory.Exists(f);
                     try
                     {
-                        // 文件夹本身没有"同目录兄弟"，翻页列表留空
-                        if (!isDir)
-                        {
-                            var dir = Path.GetDirectoryName(f);
-                            foreach (var x in Directory.GetFiles(dir))
-                                if (FileTypes.IsPreviewable(x)) sibs.Add(x);
-                        }
+                        // 与正常触发一致：同目录的可预览文件 + 文件夹都要收进来，
+                        // 否则排查"文件夹翻不动"这类问题时，命令行入口复现不出真实行为
+                        var dir = isDir ? f : Path.GetDirectoryName(f);
+                        var dirs = DirNameSet(dir);
+                        var all = new List<string>(Directory.GetFileSystemEntries(dir));
+                        ExplorerSelection.SortNatural(all);
+                        foreach (var x in all)
+                            if (FileTypes.IsPreviewable(x) || dirs.Contains(FileNameOf(x))) sibs.Add(x);
                     }
                     catch { }
                     Log.I(LogKind.App, "--preview 直接预览：" + f + (isDir ? "（文件夹）" : "（同目录可翻页 " + sibs.Count + " 个）"));
@@ -1589,10 +1633,20 @@ namespace QuickPreview
                     {
                         int id = 0;
                         if (root.TryGetProperty("id", out var fsid)) fsid.TryGetInt32(out id);
-                        if (_allowed.Contains(fsp.GetString()))
+                        if (IsUnderAllowedDir(fsp.GetString()))
                             _ = HandleFolderStatAsync(id, fsp.GetString());
                         else
                             Log.W(LogKind.Web, "拒绝统计未授权路径：" + fsp.GetString());
+                    }
+                    else if (type == "folderList" && root.TryGetProperty("path", out var flp))
+                    {
+                        // 文件夹预览里逐层展开子目录：只读这一层，不做递归统计
+                        int id = 0;
+                        if (root.TryGetProperty("id", out var flid)) flid.TryGetInt32(out id);
+                        if (IsUnderAllowedDir(flp.GetString()))
+                            _ = HandleFolderListAsync(id, flp.GetString());
+                        else
+                            Log.W(LogKind.Web, "拒绝列出未授权路径：" + flp.GetString());
                     }
                     else if (type == "emfToPng" && root.TryGetProperty("base64", out var emfB64))
                     {
@@ -1805,6 +1859,7 @@ namespace QuickPreview
                 elapsedMs = r.elapsedMs,
                 created = r.created.ToString("yyyy-MM-dd HH:mm"),
                 modified = r.modified.ToString("yyyy-MM-dd HH:mm"),
+                entriesTotal = r.entriesTotal,
                 entries = r.entries.Select(e => new
                 {
                     name = e.name,
@@ -1827,6 +1882,80 @@ namespace QuickPreview
                     Log.E(LogKind.Web, "回传文件夹统计失败", ex);
                 }
             }));
+        }
+
+        /// <summary>
+        /// 列出某个文件夹的直接子项（后台线程执行）。
+        /// 与 folderStat 分开：展开一层只需读这一层，不该把整棵子树重新统计一遍。
+        /// </summary>
+        private async System.Threading.Tasks.Task HandleFolderListAsync(int id, string path)
+        {
+            FolderStatResult r;
+            try
+            {
+                r = await System.Threading.Tasks.Task.Run(() => FolderStats.List(path))
+                                                     .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                r = new FolderStatResult { ok = false, error = ex.Message };
+            }
+
+            var payload = JsonSerializer.Serialize(new
+            {
+                type = "folderListResult",
+                id = id,
+                ok = r.ok,
+                error = r.error,
+                path = r.path,
+                total = r.entriesTotal,
+                entries = r.entries.Select(e => new
+                {
+                    name = e.name,
+                    size = e.size,
+                    dir = e.dir,
+                    modified = e.modified.ToString("yyyy-MM-dd HH:mm")
+                })
+            });
+
+            BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    if (_coreReady && _core != null)
+                        _core.PostWebMessageAsJson(payload);
+                }
+                catch (Exception ex)
+                {
+                    Log.E(LogKind.Web, "回传文件夹列表失败", ex);
+                }
+            }));
+        }
+
+        /// <summary>
+        /// 路径是否在本次预览的授权范围内：正是下发的文件/文件夹，或它们下面的任意子路径。
+        ///
+        /// 文件夹预览要能逐层展开，第二层以后的路径不可能在发 open 时就登记，
+        /// 所以对「已授权文件夹的子路径」放行 —— 但只用于 folderStat / folderList，
+        /// 文件内容的 __local 通道仍然只认精确名单（不让页面借展开之名读任意文件）。
+        /// </summary>
+        private bool IsUnderAllowedDir(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            if (_allowed.Contains(path)) return true;
+
+            // 先用字符串前缀筛，命中了才去问磁盘 —— 方向键连按时每次都要过一遍
+            // 授权列表，逐个 Directory.Exists 在几百个兄弟项时会有明显开销。
+            foreach (var a in _allowed)
+            {
+                if (string.IsNullOrEmpty(a) || path.Length <= a.Length + 1) continue;
+                if (!path.StartsWith(a, StringComparison.OrdinalIgnoreCase)) continue;
+                char sep = path[a.Length];
+                if (sep != '\\' && sep != '/') continue;
+                try { if (Directory.Exists(a)) return true; }
+                catch { /* 单个授权项出错不影响其它项 */ }
+            }
+            return false;
         }
 
         /// <summary>

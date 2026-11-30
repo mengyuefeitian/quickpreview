@@ -56,6 +56,10 @@ onHostMessage((msg: any) => {
     const cb = pendingStats.get(msg.id);
     if (cb) { pendingStats.delete(msg.id); cb(msg as FolderStatReply); }
   }
+  if (msg && msg.type === 'folderListResult' && typeof msg.id === 'number') {
+    const cb = pendingLists.get(msg.id);
+    if (cb) { pendingLists.delete(msg.id); cb(msg as FolderListReply); }
+  }
   if (msg && msg.type === 'emfPng' && typeof msg.id === 'number') {
     const cb = pendingEmf.get(msg.id);
     if (cb) { pendingEmf.delete(msg.id); cb(msg as EmfReply); }
@@ -90,6 +94,8 @@ export type FolderStatReply = {
   size?: number; files?: number; dirs?: number;
   truncated?: boolean; elapsedMs?: number;
   created?: string; modified?: string;
+  /** 直接子项总数；entries 可能被上限截断 */
+  entriesTotal?: number;
   entries?: FolderStatEntry[];
 };
 const pendingStats = new Map<number, (r: FolderStatReply) => void>();
@@ -104,6 +110,30 @@ export function requestFolderStat(path: string, timeoutMs = 30000): Promise<Fold
     }, timeoutMs);
     pendingStats.set(id, (r) => { clearTimeout(timer); resolve(r); });
     postToHost({ type: 'folderStat', id, path });
+  });
+}
+
+// ---------- 文件夹逐层展开：只列一层 ----------
+// folderStat 会把整棵子树递归走一遍（最多 3 秒），展开一个子目录时用它既慢又没必要，
+// 所以单独开一条「只列这一层」的通道。授权由宿主校验（已预览文件夹的子路径放行）。
+export type FolderListReply = {
+  ok: boolean; error?: string; path?: string;
+  /** 直接子项总数；entries 可能因上限被截断 */
+  total?: number;
+  entries?: FolderStatEntry[];
+};
+const pendingLists = new Map<number, (r: FolderListReply) => void>();
+let listSeq = 1;
+
+export function requestFolderList(path: string, timeoutMs = 20000): Promise<FolderListReply> {
+  return new Promise<FolderListReply>((resolve, reject) => {
+    if (!isWebView2) { resolve({ ok: false, error: '非 WebView2 环境' }); return; }
+    const id = listSeq++;
+    const timer = setTimeout(() => {
+      if (pendingLists.delete(id)) reject(new Error('列出文件夹超时'));
+    }, timeoutMs);
+    pendingLists.set(id, (r) => { clearTimeout(timer); resolve(r); });
+    postToHost({ type: 'folderList', id, path });
   });
 }
 

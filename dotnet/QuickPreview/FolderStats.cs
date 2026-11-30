@@ -18,6 +18,8 @@ namespace QuickPreview
         public long elapsedMs;
         public DateTime created;
         public DateTime modified;
+        /// <summary>直接子项总数（entries 只是前 maxEntries 个，用来判断有没有被截断）。</summary>
+        public int entriesTotal;
         public List<FolderEntry> entries = new List<FolderEntry>();
     }
 
@@ -36,7 +38,7 @@ namespace QuickPreview
     /// </summary>
     public static class FolderStats
     {
-        public static FolderStatResult Stat(string path, int timeoutMs = 3000, int maxEntries = 60)
+        public static FolderStatResult Stat(string path, int timeoutMs = 3000, int maxEntries = 300)
         {
             var r = new FolderStatResult { path = path };
             var sw = Stopwatch.StartNew();
@@ -60,8 +62,9 @@ namespace QuickPreview
                     try { r.entries.Add(new FolderEntry { name = sd.Name, size = 0, dir = true, modified = sd.LastWriteTime }); }
                     catch { }
                 }
-                r.entries = r.entries.OrderByDescending(e => e.dir).ThenByDescending(e => e.size)
-                                     .Take(maxEntries).ToList();
+                r.entries = r.entries.OrderByDescending(e => e.dir).ThenByDescending(e => e.size).ToList();
+                r.entriesTotal = r.entries.Count;
+                r.entries = r.entries.Take(maxEntries).ToList();
 
                 // 递归统计总大小
                 var stack = new Stack<string>();
@@ -104,6 +107,64 @@ namespace QuickPreview
             {
                 r.error = ex.Message;
                 Log.E(LogKind.Preview, "文件夹统计失败：" + path, ex);
+            }
+
+            return r;
+        }
+
+        /// <summary>
+        /// 只列一层：某文件夹的直接子项，不做递归统计（毫秒级返回）。
+        ///
+        /// 文件夹预览要能逐层展开子目录，而 Stat 每次都会把整棵子树走一遍（最多 3 秒），
+        /// 展开一个子目录时重算整棵子树既慢又没意义 —— 这里只读这一层的目录项。
+        /// 排序：目录在前，同类按资源管理器「名称」列的口径（数字感知 + locale）。
+        /// </summary>
+        public static FolderStatResult List(string path, int maxEntries = 500)
+        {
+            var r = new FolderStatResult { path = path };
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                var di = new DirectoryInfo(path);
+                if (!di.Exists) { r.error = "文件夹不存在"; return r; }
+
+                r.modified = di.LastWriteTime;
+
+                var all = new List<FolderEntry>();
+                foreach (var fi in di.EnumerateFiles())
+                {
+                    try { all.Add(new FolderEntry { name = fi.Name, size = fi.Length, dir = false, modified = fi.LastWriteTime }); }
+                    catch { }
+                }
+                foreach (var sd in di.EnumerateDirectories())
+                {
+                    try { all.Add(new FolderEntry { name = sd.Name, size = 0, dir = true, modified = sd.LastWriteTime }); }
+                    catch { }
+                }
+
+                all.Sort((a, b) =>
+                {
+                    if (a.dir != b.dir) return a.dir ? -1 : 1;
+                    return ExplorerSelection.CompareNames(a.name, b.name);
+                });
+
+                r.entriesTotal = all.Count;
+                r.entries = all.Count > maxEntries ? all.GetRange(0, maxEntries) : all;
+                r.files = all.Count(e => !e.dir);
+                r.dirs = all.Count(e => e.dir);
+
+                sw.Stop();
+                r.elapsedMs = sw.ElapsedMilliseconds;
+                r.ok = true;
+
+                Log.D(LogKind.Preview, string.Format(
+                    "列出文件夹：{0} → {1} 项（{2} 个目录 / {3} 个文件，{4}ms）",
+                    path, r.entriesTotal, r.dirs, r.files, r.elapsedMs));
+            }
+            catch (Exception ex)
+            {
+                r.error = ex.Message;
+                Log.E(LogKind.Preview, "列出文件夹失败：" + path, ex);
             }
 
             return r;
