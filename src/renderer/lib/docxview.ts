@@ -597,27 +597,45 @@ function kidCount(sec: HTMLElement | undefined): number {
 }
 
 /**
- * 丢掉「首段分页」造出来的假空白页。
+ * 丢掉「冗余段前分页」造出来的空节。
  *
- * docx-preview 的 splitBySection 遇到 pageBreakBefore 就把**当前页已经累积的内容**
- * 切出去当一页。如果这个段落正好是正文第一个段落，切出去的就是一张空页 ——
- * 而 Word 里根本不会有这一页（最开头没有内容可分，分了也分不出新页）。
+ * docx-preview 的 splitBySection 一遇到 pageBreakBefore 就立刻把当前页切出去另起一节，
+ * 它不知道这个段落其实已经站在页首 —— Word 里「文档第一段」和「某一节的第一段」
+ * 的段前分页都是空操作（前面没有内容可分，分了也分不出新页）。于是切出来的这一节
+ * 正文为空，预览里就多一张白纸。
  *
- * 判据在 docxsec 的 firstParaBreakBefore（沿 basedOn 链看样式），这里只负责摘。
- * 保守起见：只有在「第 1 个 section 的正文完全为空」且「后面还有别的 section」时才摘，
- * 免得把真正的空白页（比如单独的扉页）或空文档清成一片白。
+ * 【不是偶发】国标/企业模板的成套手册几乎都是这个结构：封面最后一段自带 sectPr
+ * 结束分节，紧接着「版权声明」段落又带 pageBreakBefore。实测某套 10 份手册，
+ * 每份都在封面后、免责声明后、正文前各多一张空白页（3 个节的 article 全部零子元素）。
+ *
+ * 判据：这一节的 article 一个子元素都没有。
+ * Word 里不存在「连一个段落都没有」的页 —— 真空白页也至少有一个空段落
+ * （那时 article 有 1 个子元素），所以这条不会误杀作者有意留的白页。
  */
-function dropBlankFirstSection(w: HTMLElement): void {
-  const secs = Array.from(w.querySelectorAll(':scope > section')) as HTMLElement[];
-  if (secs.length < 2) return;
-  const first = secs[0];
-  const art = first.querySelector(':scope > article');
-  if (!art) return;
-  if (art.children.length) return;
+export function isBlankSection(s: HTMLElement): boolean {
+  const art = s.querySelector(':scope > article');
+  if (!art) return false;
+  if (art.children.length) return false;
   // article 空了也可能有浮动元素被挪到了别处，确认这一节的正文真的什么都没画。
   // 【只看 article 里面】页眉里常有一张 SVG 水印，按整节查会永远命中、永远删不掉。
-  if (art.querySelector('img, table, svg')) return;
-  first.remove();
+  if (art.querySelector('img, table, svg')) return false;
+  return true;
+}
+
+/** 摘掉所有空节，返回摘掉的数量。至少要留一节，免得把空文档清成一片白。 */
+export function dropBlankSections(w: HTMLElement): number {
+  const secs = Array.from(w.querySelectorAll(':scope > section')) as HTMLElement[];
+  if (secs.length < 2) return 0;
+  let live = secs.length;
+  let removed = 0;
+  for (const s of secs) {
+    if (live <= 1) break;
+    if (!isBlankSection(s)) continue;
+    s.remove();
+    live--;
+    removed++;
+  }
+  return removed;
 }
 
 /** 预处理分步耗时压成一行日志（只列 ≥20ms 的项，否则太吵） */
@@ -725,7 +743,7 @@ export async function renderDocxViewer(
    * pageCount 兜底成 1、singlePageMode=false、paintPages 直接 return，
    * 页面元素虽在 DOM 里但样式与显示逻辑全部落空 —— 表现就是"整页空白"。
    */
-  async function renderInto(src: ArrayBuffer | Blob, dropBlankFirst = false): Promise<HTMLElement | null> {
+  async function renderInto(src: ArrayBuffer | Blob): Promise<HTMLElement | null> {
     const off = document.createElement('div');
     off.style.cssText = 'position:absolute;left:-99999px;top:0;width:1000px;';
     document.body.appendChild(off);
@@ -739,7 +757,11 @@ export async function renderDocxViewer(
       throw e;
     }
     if (!w) { off.remove(); return null; }
-    if (dropBlankFirst) dropBlankFirstSection(w);
+    // 首屏与整篇走同一条路：冗余段前分页造出来的空节一律摘掉（Word 里没有这些页）
+    const dropped = dropBlankSections(w);
+    if (dropped) {
+      postToHost({ type: 'log', message: `Word 摘掉冗余段前分页造成的空白页：${dropped} 张` });
+    }
     off.removeChild(w);
     off.remove();
     return w;
@@ -1094,12 +1116,12 @@ export async function renderDocxViewer(
       // 迷你包在整篇重打包之前就做好了 —— 正好用来先把第 1 页交出去。
       // ⚠️ 这里必须**当场露出**，不能只把 wrapper 存起来等 prepareDocx 返回：
       // 返回之前还有一次整篇重打包（214MB 那份 15 秒），存着等于白等。
-      onMini: async (blob, dropFirstBlank, mi) => {
+      onMini: async (blob, _dropFirstBlank, mi) => {
         if (stale()) return;
         opts.progress?.('正在显示第 1 页…');
         let mw: HTMLElement | null = null;
         try {
-          mw = await renderInto(blob, dropFirstBlank);
+          mw = await renderInto(blob);
         } catch {
           mw = null;                   // 迷你包渲染失败就当没有，整篇照常走
         }
@@ -1222,7 +1244,7 @@ export async function renderDocxViewer(
       opts.progress?.('正在生成页面…');
       await paintFrame();     // 先把这句提示真正画出去，再开始这段无法细分的重活
     }
-    wrapper = await renderInto(input, secInfo?.dropFirstBlankPage === true);
+    wrapper = await renderInto(input);
   } catch (e) {
     styleHost.remove();
     throw e;
@@ -1467,7 +1489,7 @@ export async function renderDocxViewer(
       + (secInfo && secInfo.fields ? `，页码域 ${secInfo.fields}→回填 ${fieldsFilled}` : '')
       + (secInfo && (secInfo.emf || secInfo.emfFailed) ? `，EMF→PNG ${secInfo.emf}${secInfo.emfFailed ? `（失败 ${secInfo.emfFailed}）` : ''}` : '')
       + (secInfo?.broken?.length ? `，放弃修改的页眉页脚 ${secInfo.broken.join(',')}` : '')
-      + (secInfo?.dropFirstBlankPage ? '，丢掉首段分页造的假空白页' : '')
+      + (secInfo?.dropFirstBlankPage ? '，首段带段前分页（Word 会忽略）' : '')
       + pageSpan(pages)
       + `，等图 ${assetsMs}ms，分页 ${Date.now() - tPage}ms`
       + (miniShown ? `，首屏 ${miniMs}ms（迷你包先显示）` : '')
