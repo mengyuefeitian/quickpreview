@@ -95,13 +95,18 @@ function inline(src: string, baseDir: string): string {
   s = s.replace(/(^|[\s(])(https?:\/\/[^\s<>()"'）]+)/g,
     (_m, pre: string, url: string) => `${pre}<a class="md-link" href="${url}" target="_blank" rel="noreferrer">${url}</a>`);
 
-  // ⑥ 行尾两个空格 → 硬换行
-  s = s.replace(/ {2,}\n/g, '<br>\n');
-
   // 还原行内代码（内容也要转义，`<b>` 就该显示成 <b>）
   s = s.replace(new RegExp(`${CODE_MARK}(\\d+)${CODE_MARK}`, 'g'),
     (_m, i: string) => `<code class="md-code">${escapeHtml(codes[Number(i)])}</code>`);
   s = s.replace(/\u0001(\d+)\u0001/g, (_m, i: string) => escapeHtml(esc[Number(i)]));
+
+  // ⑥ 换行 → 硬换行（GFM breaks 语义）。
+  // 必须放在所有行内规则之后：前面的强调、链接、裸链接都要靠 \n 当"行边界"，
+  // 提前换成 <br> 会把跨行的配对逻辑搅乱。
+  // 按 CommonMark，段内单个换行只折成一个空格 —— 但用 Markdown 写中文文档时，
+  // 作者写几行就是几行，折成空格会让整段挤成一坨、没法读，所以这里一律保留断行；
+  // 行尾那两个空格（CommonMark 的硬换行写法）被 [ \t]* 一起吃进同一个 <br>，不会出双份。
+  s = s.replace(/[ \t]*\n/g, '<br>\n');
   return s;
 }
 
