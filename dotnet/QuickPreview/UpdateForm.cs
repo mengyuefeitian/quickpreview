@@ -23,11 +23,15 @@ namespace QuickPreview
     {
         private readonly bool _checkOnOpen;          // 打开后先联网检查（手动模式）
         private readonly Action _onExitForInstall;   // 安装程序已启动 → 让宿主退出
+        private readonly Action<string, string, ToolTipIcon> _notify;   // 托盘气泡提示
+        private readonly Action<string> _setTrayText;                    // 更新托盘图标提示文字（null 恢复默认）
         private UpdateInfo _info;
         private bool _noActivate;                    // 自动提示：显示但不抢焦点
 
         private CancellationTokenSource _cts;
         private bool _downloading;
+        private bool _background;                    // 本次下载是「后台升级」：窗口收进托盘，完成后自动安装
+        private bool _hideGuard;                     // 防止最小化 → 隐藏时 OnSizeChanged 重入
         private bool _installable;                   // 能否一键静默安装（安装版 + 有资产）
         private bool _closedForInstall;
 
@@ -38,22 +42,28 @@ namespace QuickPreview
         private Label _status;
         private ProgressBar _bar;
         private Button _btnPrimary;
+        private Button _btnBackground;
         private Button _btnLater;
         private Button _btnSkip;
         private Button _btnClose;
+        private ToolTip _tips;
 
         /// <summary>手动检查模式：开窗即开始检查。</summary>
-        public UpdateForm(Action onExitForInstall)
-            : this(null, onExitForInstall)
+        public UpdateForm(Action onExitForInstall,
+            Action<string, string, ToolTipIcon> notify = null, Action<string> setTrayText = null)
+            : this(null, onExitForInstall, notify, setTrayText)
         {
             _checkOnOpen = true;
         }
 
         /// <summary>直接展示某个已查到的新版本。</summary>
-        public UpdateForm(UpdateInfo info, Action onExitForInstall)
+        public UpdateForm(UpdateInfo info, Action onExitForInstall,
+            Action<string, string, ToolTipIcon> notify = null, Action<string> setTrayText = null)
         {
             _info = info;
             _onExitForInstall = onExitForInstall;
+            _notify = notify;
+            _setTrayText = setTrayText;
             BuildUi();
         }
 
@@ -63,14 +73,17 @@ namespace QuickPreview
         /// <summary>正在下载/安装。此时外部不要再重建窗口，否则会把下载打断。</summary>
         public bool IsBusy { get { return _downloading; } }
 
-        /// <summary>显示窗口。activate=false 时只浮在最上层，不抢焦点。</summary>
+        /// <summary>显示窗口（包括从托盘恢复）。activate=false 时只浮在最上层，不抢焦点。</summary>
         public void ShowUpdateWindow(bool activate)
         {
             _noActivate = !activate;
             try
             {
                 TopMost = true;
-                Show();
+                if (!Visible) Show();
+                // 必须在 Show 之后复位：隐藏期间改 WindowState 清不掉原生的最小化标志，
+                // 不补这一步从托盘恢复出来仍会是最小化状态
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                 if (activate)
                 {
                     BringToFront();
@@ -83,6 +96,62 @@ namespace QuickPreview
             }
         }
 
+        // 点标题栏最小化按钮：不真正最小化，直接收进系统托盘（不占任务栏），
+        // 点托盘图标或托盘菜单可重新打开。
+        private const int WM_SYSCOMMAND = 0x0112;
+        private const int SC_MINIMIZE = 0xF020;
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_SYSCOMMAND && (m.WParam.ToInt64() & 0xFFF0) == SC_MINIMIZE)
+            {
+                HideToTray();
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            if (WindowState == FormWindowState.Minimized)
+            {
+                // 程序化最小化等其它路径：等本次状态切换完成后，再收进托盘并复位状态
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (IsDisposed || Disposing) return;
+                        if (WindowState == FormWindowState.Minimized) HideToTray();
+                    }));
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>把窗口收进系统托盘。正在进行的下载不受影响，继续在后台跑。</summary>
+        public void HideToTray(bool notify = true)
+        {
+            if (_hideGuard) return;
+            _hideGuard = true;
+            try
+            {
+                Hide();
+                // 隐藏状态下把最小化标记复位，否则下次从托盘恢复出来仍是最小化样式
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            }
+            catch { }
+            finally
+            {
+                _hideGuard = false;
+            }
+            if (notify)
+            {
+                Log.I(LogKind.Update, "更新：窗口已收进托盘");
+                Notify("更新窗口已收进托盘", "点击托盘图标，或托盘菜单「检查更新…」可重新打开。", ToolTipIcon.Info);
+            }
+        }
+
         // ---------- 界面 ----------
         private void BuildUi()
         {
@@ -90,7 +159,7 @@ namespace QuickPreview
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
-            MinimizeBox = false;
+            MinimizeBox = true;      // 最小化后收进系统托盘（由 OnSizeChanged 接管）
             ShowInTaskbar = false;
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = new Font("Microsoft YaHei", 9f);
@@ -179,8 +248,8 @@ namespace QuickPreview
             _btnPrimary = new Button
             {
                 Text = "立即更新",
-                Location = new Point(104, 396),
-                Size = new Size(144, 34),
+                Location = new Point(24, 396),
+                Size = new Size(104, 34),
                 Enabled = false,
                 // 不给键盘焦点：本程序的核心操作就是空格，用户很可能在更新窗口开着时
                 // 顺手按空格去预览文件；若这个按钮正持有焦点，一次空格就会开始下载并静默安装。
@@ -189,11 +258,24 @@ namespace QuickPreview
             };
             _btnPrimary.Click += OnPrimaryClick;
 
+            _btnBackground = new Button
+            {
+                Text = "后台升级",
+                Location = new Point(140, 396),
+                Size = new Size(104, 34),
+                Visible = false,
+                TabStop = false
+            };
+            _btnBackground.Click += OnBackgroundUpgradeClick;
+
+            _tips = new ToolTip();
+            _tips.SetToolTip(_btnBackground, "窗口收进托盘，后台下载并自动安装重启，期间不打断当前使用");
+
             _btnLater = new Button
             {
                 Text = "稍后提醒",
                 Location = new Point(256, 396),
-                Size = new Size(92, 34),
+                Size = new Size(88, 34),
                 Visible = false
             };
             _btnLater.Click += (s, e) =>
@@ -207,7 +289,7 @@ namespace QuickPreview
             {
                 Text = "跳过此版",
                 Location = new Point(356, 396),
-                Size = new Size(92, 34),
+                Size = new Size(88, 34),
                 Visible = false
             };
             _btnSkip.Click += (s, e) =>
@@ -225,6 +307,12 @@ namespace QuickPreview
             };
             _btnClose.Click += (s, e) =>
             {
+                // 后台升级进行中：关闭只是收进托盘，不打断后台任务；要停请点「取消下载」
+                if (_background && _downloading)
+                {
+                    HideToTray();
+                    return;
+                }
                 // 下载中点关闭＝取消下载，不留半截文件
                 try { if (_cts != null) _cts.Cancel(); } catch { }
                 Close();
@@ -239,6 +327,7 @@ namespace QuickPreview
             Controls.Add(_status);
             Controls.Add(_bar);
             Controls.Add(_btnPrimary);
+            Controls.Add(_btnBackground);
             Controls.Add(_btnLater);
             Controls.Add(_btnSkip);
             Controls.Add(_btnClose);
@@ -278,6 +367,8 @@ namespace QuickPreview
             _bar.MarqueeAnimationSpeed = 30;
             _btnPrimary.Enabled = false;
             _btnPrimary.Text = "立即更新";
+            _btnBackground.Visible = false;
+            _btnBackground.Enabled = false;
             _btnLater.Visible = false;
             _btnSkip.Visible = false;
             _btnClose.Enabled = true;
@@ -294,6 +385,8 @@ namespace QuickPreview
             _bar.Value = 1000;
             _btnPrimary.Enabled = false;
             _btnPrimary.Text = "立即更新";
+            _btnBackground.Visible = false;
+            _btnBackground.Enabled = false;
             _btnLater.Visible = false;
             _btnSkip.Visible = false;
         }
@@ -310,6 +403,8 @@ namespace QuickPreview
             _bar.Value = 0;
             _btnPrimary.Enabled = false;
             _btnPrimary.Text = "立即更新";
+            _btnBackground.Visible = false;
+            _btnBackground.Enabled = false;
             _btnLater.Visible = false;
             _btnSkip.Visible = false;
         }
@@ -355,6 +450,9 @@ namespace QuickPreview
                 _btnPrimary.Enabled = true;
             }
 
+            _btnBackground.Visible = _installable;
+            _btnBackground.Enabled = _installable;
+            _btnBackground.Text = "后台升级";
             _btnLater.Visible = true;
             _btnSkip.Visible = true;
             _btnClose.Enabled = true;
@@ -409,15 +507,49 @@ namespace QuickPreview
                 return;
             }
 
+            await StartDownloadAsync(background: false);
+        }
+
+        /// <summary>「后台升级」：窗口立即收进托盘，后台下载完成后自动安装并重启。</summary>
+        private async void OnBackgroundUpgradeClick(object sender, EventArgs e)
+        {
+            if (_downloading) return;
+            if (_info == null || !_info.HasAsset || !_installable)
+            {
+                OpenReleasesPage();
+                return;
+            }
+
+            HideToTray(notify: false);
+            await StartDownloadAsync(background: true);
+        }
+
+        private async Task StartDownloadAsync(bool background)
+        {
+            if (_info == null) return;
+
+            _background = background;
             _downloading = true;
             _btnPrimary.Text = "取消下载";
+            _btnPrimary.Enabled = true;
+            _btnBackground.Visible = false;
             _btnLater.Enabled = false;
             _btnSkip.Enabled = false;
-            _btnClose.Enabled = false;
+            // 后台模式下允许关闭窗口（关闭只是重新收进托盘，不取消后台任务）
+            _btnClose.Enabled = background;
             _bar.Style = ProgressBarStyle.Continuous;
             _bar.Value = 0;
             _status.ForeColor = Color.FromArgb(90, 90, 90);
-            _status.Text = "准备下载…";
+            _status.Text = background ? "后台下载准备中…" : "准备下载…";
+
+            if (background)
+            {
+                Log.I(LogKind.Update, "更新：开始后台升级 v" + _info.Version + "，窗口已收进托盘");
+                Notify("正在后台下载更新",
+                    "v" + _info.Version + " 下载完成后会自动安装并重启，期间可照常使用 QuickPreview。",
+                    ToolTipIcon.Info);
+                UpdateTrayProgress(0);
+            }
 
             if (_cts != null) _cts.Dispose();
             _cts = new CancellationTokenSource();
@@ -432,8 +564,11 @@ namespace QuickPreview
                 UpdateService.CleanupOldDownloads(path);
                 AppConfig.SetLastUpdatedVersion(_info.Version);
 
-                _status.Text = "校验通过，正在启动安装程序…";
+                _status.Text = background ? "校验通过，正在自动安装并重启…" : "校验通过，正在启动安装程序…";
                 _bar.Value = 1000;
+
+                if (background)
+                    Log.I(LogKind.Update, "更新：后台升级包已就绪，准备静默安装并重启");
 
                 UpdateService.RunInstaller(path);
 
@@ -444,17 +579,23 @@ namespace QuickPreview
             }
             catch (OperationCanceledException)
             {
-                Log.I(LogKind.Update, "更新：用户取消下载");
+                Log.I(LogKind.Update, background ? "更新：用户取消后台升级" : "更新：用户取消下载");
                 ResetAfterDownload("已取消下载。", Color.FromArgb(150, 110, 40));
+                if (background)
+                    Notify("已取消后台更新", "可随时重新打开更新窗口继续。", ToolTipIcon.Info);
             }
             catch (Exception ex)
             {
-                Log.E(LogKind.Update, "更新：下载或安装失败", ex);
+                Log.E(LogKind.Update, background ? "更新：后台升级下载或安装失败" : "更新：下载或安装失败", ex);
                 ResetAfterDownload("更新失败：" + ex.Message, Color.FromArgb(176, 60, 60));
+                if (background)
+                    Notify("后台更新失败", ex.Message, ToolTipIcon.Error);
             }
             finally
             {
                 _downloading = false;
+                _background = false;
+                RestoreTrayText();
             }
         }
 
@@ -469,6 +610,9 @@ namespace QuickPreview
                 _bar.Value = 0;
                 _btnPrimary.Text = "重试下载";
                 _btnPrimary.Enabled = true;
+                _btnBackground.Visible = _installable;
+                _btnBackground.Enabled = true;
+                _btnBackground.Text = "后台升级";
                 _btnLater.Enabled = true;
                 _btnSkip.Enabled = true;
                 _btnClose.Enabled = true;
@@ -494,12 +638,44 @@ namespace QuickPreview
                 if (p.BytesPerSecond > 0)
                     sb.Append(" · ").Append(HumanSize((long)p.BytesPerSecond)).Append("/s");
                 _status.Text = sb.ToString();
+
+                if (_background) UpdateTrayProgress((int)Math.Round(p.Fraction * 100));
             }
             catch { }
         }
 
+        private void UpdateTrayProgress(int percent)
+        {
+            if (_setTrayText == null) return;
+            try
+            {
+                var ver = _info != null ? " v" + _info.Version : "";
+                _setTrayText("QuickPreview · 后台更新" + ver + " " + Math.Max(0, Math.Min(100, percent)) + "%");
+            }
+            catch { }
+        }
+
+        private void RestoreTrayText()
+        {
+            if (_setTrayText == null) return;
+            try { _setTrayText(null); } catch { }
+        }
+
+        private void Notify(string title, string text, ToolTipIcon icon)
+        {
+            try { if (_notify != null) _notify(title, text, icon); } catch { }
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // 后台升级进行中：用户点关闭只是收进托盘，不打断下载；要停请点窗口里的「取消下载」
+            if (!_closedForInstall && _background && _downloading
+                && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                HideToTray();
+                return;
+            }
             if (!_closedForInstall)
             {
                 try { if (_cts != null) _cts.Cancel(); } catch { }

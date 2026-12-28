@@ -293,7 +293,7 @@ namespace QuickPreview
             _tray = new NotifyIcon
             {
                 Icon = AppIcon(),
-                Text = "QuickPreview — 资源管理器中选中文件后按空格预览",
+                Text = TrayDefaultText,
                 Visible = true
             };
 
@@ -372,8 +372,43 @@ namespace QuickPreview
             });
 
             _tray.ContextMenuStrip = menu;
-            _tray.DoubleClick += (s, e) => TriggerPreviewFromExplorer();
+            // 左键单击：把收进托盘的更新窗口调回来（没有隐藏的更新窗口时不做任何事）
+            _tray.MouseClick += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left) RestoreHiddenUpdateWindow();
+            };
+            _tray.DoubleClick += (s, e) =>
+            {
+                // 刚把隐藏的更新窗口从托盘调回来，这一次双击不当成"预览当前文件"
+                if ((DateTime.UtcNow - _updateRestoredAt).TotalMilliseconds < 700) return;
+                TriggerPreviewFromExplorer();
+            };
             Log.I(LogKind.App, "托盘图标已就绪");
+        }
+
+        private const string TrayDefaultText = "QuickPreview — 资源管理器中选中文件后按空格预览";
+
+        /// <summary>更新后台下载时在托盘图标提示文字里显示进度；传 null 恢复默认文字。</summary>
+        internal void SetTrayText(string text)
+        {
+            try
+            {
+                if (_tray == null) return;
+                var t = string.IsNullOrEmpty(text) ? TrayDefaultText : text;
+                _tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
+            }
+            catch { }
+        }
+
+        private DateTime _updateRestoredAt = DateTime.MinValue;
+
+        private void RestoreHiddenUpdateWindow()
+        {
+            if (_updateForm == null || _updateForm.IsDisposed) return;
+            if (_updateForm.Visible) return;
+            _updateRestoredAt = DateTime.UtcNow;
+            _updateForm.ShowUpdateWindow(true);
+            Log.I(LogKind.Update, "更新：从托盘恢复更新窗口");
         }
 
         private void ShowAbout()
@@ -495,9 +530,9 @@ namespace QuickPreview
 
             if (_updateForm != null && !_updateForm.IsDisposed)
             {
-                if (_updateForm.IsBusy)
+                if (_updateForm.IsBusy || !_updateForm.Visible)
                 {
-                    // 正在下载/安装，打断没有意义，只把窗口提到前面
+                    // 正在后台下载，或窗口已收进托盘：只需重新显示，不重查、不打断
                     _updateForm.ShowUpdateWindow(true);
                     return;
                 }
@@ -506,7 +541,7 @@ namespace QuickPreview
                 _updateForm = null;
             }
 
-            _updateForm = new UpdateForm(ExitForInstall);
+            _updateForm = new UpdateForm(ExitForInstall, Balloon, SetTrayText);
             _updateForm.FormClosed += (s, e) => { _updateForm = null; };
             _updateForm.ShowUpdateWindow(true);
         }
@@ -518,7 +553,7 @@ namespace QuickPreview
                 _updateForm.ShowUpdateWindow(activate);
                 return;
             }
-            _updateForm = new UpdateForm(info, ExitForInstall);
+            _updateForm = new UpdateForm(info, ExitForInstall, Balloon, SetTrayText);
             _updateForm.FormClosed += (s, e) => { _updateForm = null; };
             _updateForm.ShowUpdateWindow(activate);
         }
