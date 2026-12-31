@@ -14,7 +14,8 @@ namespace QuickPreview
     /// 这里只用 Win32（无 COM），因此可以在键盘钩子的「输入同步调用」上下文里安全调用，
     /// 且必须在 1 毫秒级返回（低层钩子超时会被 Windows 直接摘掉）。
     /// 判断依据两条，任一成立即视为「在输入框里」：
-    ///   ① 焦点控件的类名是编辑框（Edit / RichEdit* / *EditBox / Scintilla …）；
+    ///   ① 焦点控件的类名是编辑框（Edit / RichEdit* / *EditBox / Scintilla …），
+    ///      或 Win11 资源管理器地址栏/搜索框的 XAML 输入宿主 InputSiteWindowClass；
     ///   ② 焦点控件有可见的文本光标（caret）—— 用来兜住类名不认识的编辑框，
     ///      资源管理器新版本、第三方外壳都可能换控件实现。
     /// </summary>
@@ -73,6 +74,12 @@ namespace QuickPreview
             // 第三方编辑器内核
             if (cls.Equals("Scintilla", StringComparison.OrdinalIgnoreCase)) return true;
             if (cls.StartsWith("TEdit", StringComparison.OrdinalIgnoreCase)) return true;
+            // Win11 资源管理器（WinUI 3）的地址栏、搜索框：焦点落在 XAML 输入宿主窗口上
+            // （类名 InputSiteWindowClass，既不是 Edit 家族也没有 Win32 caret）。
+            // 不认它的话，搜索框里用输入法打拼音后按空格上屏，空格会被吞去开预览、
+            // 输入法被打断，拼音串原样上屏。实测（Win11 26300）：
+            // 搜索框/地址栏聚焦=InputSiteWindowClass，文件列表聚焦=DirectUIHWND。
+            if (cls.Equals("InputSiteWindowClass", StringComparison.OrdinalIgnoreCase)) return true;
             return false;
         }
 

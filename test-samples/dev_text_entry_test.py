@@ -112,6 +112,8 @@ static class T
             new object[] { "SearchEditBox",   true  },
             new object[] { "Scintilla",       true  },
             new object[] { "TEdit",           true  },
+            // Win11 资源管理器地址栏/搜索框（WinUI TextBox）的焦点宿主窗口
+            new object[] { "InputSiteWindowClass", true  },
             // 这些不能被误判，否则空格再也打不开预览
             new object[] { "CabinetWClass",   false },
             new object[] { "DirectUIHWND",    false },
